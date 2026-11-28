@@ -93,13 +93,14 @@ class ElectraAirConditioner:
             return self._oper_data["AC_MODE"] != OperationMode.STANDBY
 
     def get_last_mode(self) -> str | None:
-        """Return the mode the unit was last running in, if the API reports one.
+        """Return the mode the unit was last running in, if it is known.
 
         Units without a ``TURN_ON_OFF`` field encode the power state in
-        ``AC_MODE``: turning off writes ``STBY`` over it. The last running mode
-        is still reported by the cloud in the ``DIAG_L2`` telemetry
-        (``O_ODU_MODE``), which also covers modes set from the Electra app or
-        the infrared remote rather than by this library.
+        ``AC_MODE``: turning off writes ``STBY`` over it. ``O_ODU_MODE`` is the
+        outdoor unit's mode, ``IDLE`` whenever it is not running, so neither
+        field holds the mode once the unit is off and idle. The last real mode
+        seen while running is kept instead (see ``_update_current_mode``), which
+        covers modes set from the Electra app or the infrared remote too.
         """
         if self.current_mode in MODE_VALUES:
             return self.current_mode
@@ -268,11 +269,31 @@ class ElectraAirConditioner:
             if temperature is not None:
                 self.collected_measure = temperature
 
-        # ``O_ODU_MODE`` reports the mode the unit was last running in, and is
-        # still populated while the unit is off, so it is the only way to know
-        # what to restore on units without a ``TURN_ON_OFF`` field. Not every
-        # unit reports it, so tolerate its absence.
-        self.current_mode = self.measurements.get("O_ODU_MODE")
+        # Keep the last mode the unit was actually running in. Neither
+        # ``OPER.AC_MODE`` (``STBY`` while off) nor ``DIAG_L2.O_ODU_MODE`` (the
+        # outdoor unit's CURRENT mode, ``IDLE`` whenever it is not running)
+        # holds the mode once the unit is off and idle, so a placeholder must
+        # not overwrite the last real value.
+        self._update_current_mode()
+
+    def _update_current_mode(self) -> None:
+        """Remember the last mode the unit was running in.
+
+        ``AC_MODE`` is the mode the unit is in right now while it runs, and is
+        overwritten with ``STBY`` when it is turned off. ``O_ODU_MODE`` reports
+        the outdoor unit's mode, which is ``IDLE`` whenever it is not running
+        (the outdoor unit only runs when the system calls for it). So the mode
+        is read from ``AC_MODE`` first and ``O_ODU_MODE`` second, and
+        ``current_mode`` is only ever updated with a real mode - a poll that
+        catches the unit off and idle keeps the last one seen.
+        """
+        for candidate in (
+            self._oper_data.get("AC_MODE"),
+            self.measurements.get("O_ODU_MODE"),
+        ):
+            if candidate in MODE_VALUES:
+                self.current_mode = candidate
+                return
 
     def get_measurement_temperature(self, field: str) -> int | None:
         """Return a temperature field from the diagnostics, in Celsius.
