@@ -158,6 +158,38 @@ def test_legacy_turn_off_writes_stby_but_keeps_the_mode_recoverable() -> None:
     assert ac.get_last_mode() == "COOL"
 
 
+def test_a_poll_that_catches_the_unit_off_and_idle_keeps_the_last_mode() -> None:
+    """The outdoor unit only runs on demand, so an idle poll must not erase it."""
+    ac = ElectraAirConditioner(_device_record())
+    # The unit runs in HEAT while the outdoor unit has not started.
+    ac.update_operation_states(_legacy_telemetry("HEAT", "IDLE"))
+    assert ac.get_last_mode() == "HEAT"
+
+    ac.turn_off()
+    # A later poll, with the unit off and the outdoor unit still idle, must not
+    # overwrite the remembered mode with a placeholder.
+    ac.update_operation_states(_legacy_off_telemetry(odu_mode="IDLE"))
+
+    assert ac.get_last_mode() == "HEAT"
+    assert ac.turn_on() is True
+    assert ac.get_mode() == "HEAT"
+
+
+def test_the_running_mode_is_read_from_ac_mode_and_not_only_the_odu() -> None:
+    """A mode the outdoor unit never ran is still remembered from AC_MODE."""
+    ac = ElectraAirConditioner(_device_record())
+    ac.update_operation_states(_legacy_telemetry("DRY", "IDLE"))
+
+    assert ac.get_last_mode() == "DRY"
+
+
+def test_ac_mode_wins_over_a_stale_odu_mode() -> None:
+    ac = ElectraAirConditioner(_device_record())
+    ac.update_operation_states(_legacy_telemetry("HEAT", "COOL"))
+
+    assert ac.get_last_mode() == "HEAT"
+
+
 def test_legacy_turn_on_without_a_known_mode_reports_failure() -> None:
     """No usable previous mode -> callers must be able to fall back."""
     for odu_mode in ("IDLE", "OFF", "0", ""):

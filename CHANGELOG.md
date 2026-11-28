@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.2.15
+
+- Fixed: a legacy unit (no `TURN_ON_OFF` field) could not restore the mode it
+  was last running in once it had been off and idle. `get_last_mode()` read
+  `DIAG_L2.O_ODU_MODE`, but that is the OUTDOOR unit's CURRENT mode and reads
+  `IDLE` whenever the outdoor unit is not running - which is most of the time,
+  since it only runs when the system calls for it. `AC_MODE` carries the mode
+  only while the unit runs (it is overwritten with `STBY` on power-off). The
+  last real mode seen is now kept: `update_operation_states()` only updates
+  `current_mode` with a value from `MODE_VALUES`, reading it from `AC_MODE`
+  first and `O_ODU_MODE` second, so a poll that catches the unit off and idle no
+  longer erases it. `turn_on()` therefore restores the real mode instead of the
+  caller falling back to COOL. Units with `TURN_ON_OFF` are unaffected - they
+  keep the mode in `AC_MODE` and never consult this.
+
 ## 1.2.14
 
 - New: `get_measurement_fault(field)` decodes the `DIAG_L2` sensor-health flags,
