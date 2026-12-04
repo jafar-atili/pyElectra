@@ -1,5 +1,29 @@
 # Changelog
 
+## 2.0.0
+
+- **Breaking:** `set_state()` returns a `WriteResult` instead of the answer it
+  received. The result carries what the cloud made of the write -
+  `WriteOutcome.ACCEPTED`, `REFUSED` or `UNREADABLE` - and the answer it was
+  read from, so a caller no longer has to repeat the classification this library
+  already makes in order to decide whether to put the state back or to reconcile
+  the write itself.
+
+  The rule is the one this library already applied, with one difference: an
+  answer whose code is not a code the contract defines - a boolean, a string, or
+  a body that is not a mapping at all - is `UNREADABLE` rather than a refusal.
+  Nothing in such an answer says the cloud turned the write down, and only a
+  refusal puts the state back, so a caller reconciles an unreadable answer
+  instead of having a value it may have written reverted underneath it.
+
+- New: `ElectraAirConditioner.get_confirmed_mode()` returns the mode the cloud
+  last confirmed the unit is in, or `None` when the state it confirmed carries
+  no mode. `get_last_mode()` answers a different question - the last mode the
+  unit was seen running in, which outlives telemetry that reports no mode (a
+  unit that is off and idle omits it). A caller that has to know whether a mode
+  change landed, and not merely what the mode was when the unit last ran, asks
+  this one.
+
 ## 1.2.16
 
 - Fixed: a write the cloud refused stayed on the device. Every command sends

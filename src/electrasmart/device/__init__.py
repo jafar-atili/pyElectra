@@ -109,6 +109,26 @@ class ElectraAirConditioner:
             return self.current_mode
         return None
 
+    def get_confirmed_mode(self) -> str | None:
+        """Return the mode the cloud confirmed the unit is in, if it said one.
+
+        ``get_last_mode()`` answers a different question: the last mode the unit
+        was seen running in, which outlives telemetry that reports no mode (a
+        unit that is off and idle omits it) and is what turning one on restores.
+        This asks what the cloud last confirmed, so a mode a command set and the
+        cloud has not answered for is not reported, and a unit whose confirmed
+        state carries no mode reports ``None`` rather than a value from an
+        earlier poll - which is what a caller that has to know whether a mode
+        change landed, and not merely what the mode was when the unit last ran,
+        needs.
+        """
+        confirmed = self._confirmed_oper_data
+        if confirmed is None:
+            return None
+
+        mode = confirmed.get("AC_MODE")
+        return mode if mode in MODE_VALUES else None
+
     def turn_on(self) -> bool:
         """Turn the unit on, keeping the mode it was last running in.
 
