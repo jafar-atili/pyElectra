@@ -437,3 +437,56 @@ def test_sensor_fault_accessors_are_none_without_the_fields() -> None:
 
     assert ac.get_indoor_coil_sensor_fault() is None
     assert ac.get_return_air_sensor_fault() is None
+
+
+def test_restore_operation_state_returns_to_the_state_the_cloud_confirmed() -> None:
+    """With no state to hand, the last confirmed one is the one that goes back."""
+    ac = _ac({"TURN_ON_OFF": "ON", "AC_MODE": "COOL", "SPT": "22", "SHABAT": "OFF"})
+    ac.update_operation_states(
+        {
+            "commandJson": {
+                "OPER": json.dumps(
+                    {"OPER": {"TURN_ON_OFF": "ON", "AC_MODE": "COOL", "SPT": "23"}}
+                ),
+                "DIAG_L2": json.dumps({"DIAG_L2": {"O_ODU_MODE": "COOL"}}),
+            },
+            "timeDelta": 5,
+        }
+    )
+
+    ac.set_temperature(25)
+    ac.set_shabat_mode(True)
+    ac.restore_operation_state()
+
+    assert ac.get_temperature() == 23
+    assert ac.get_shabat_mode() is None
+
+
+def test_restore_operation_state_without_a_confirmed_state_changes_nothing() -> None:
+    """A device the cloud never answered for is left as it is."""
+    ac = ElectraAirConditioner(_device_record())
+
+    ac.restore_operation_state()
+
+    assert json.loads(ac.get_operation_state())["OPER"] == {}
+
+
+def test_restore_operation_state_puts_the_whole_state_back() -> None:
+    """The state that comes back is exactly the one the device carried.
+
+    A refused write has to leave nothing behind, a field it set included, and
+    a field the unit never reported has to stay unreported.
+    """
+    ac = _ac({"TURN_ON_OFF": "ON", "AC_MODE": "COOL", "SPT": "22", "SHABAT": "OFF"})
+    before = ac.get_operation_state()
+
+    ac.set_temperature(25)
+    ac.set_shabat_mode(True)
+    assert ac.get_operation_state() != before
+
+    ac.restore_operation_state(before)
+
+    assert ac.get_operation_state() == before
+    assert ac.get_temperature() == 22
+    assert ac.get_shabat_mode() is False
+    assert "FANSPD" not in json.loads(ac.get_operation_state())["OPER"]

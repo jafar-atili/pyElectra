@@ -269,16 +269,39 @@ class ElectraAPI:
             ac.update_operation_states(resp[Attributes.DATA])
 
     async def set_state(self, device: ElectraAirConditioner) -> dict[str, Any]:
-        json_command = device.get_operation_state()
+        """Send the operation state of a device and report the answer.
 
+        A write the cloud refuses would leave the value the caller set on the
+        device, and the whole state is sent by every command, so the next write
+        - whichever command it belongs to - would carry it again. A refusal puts
+        the device back to the state the cloud last confirmed, and an accepted
+        write confirms the state it was sent, so what the device carries is what
+        the cloud has.
+
+        Only a refusal puts the state back. An answer that never arrived cannot
+        tell whether the cloud took the write, and undoing one it did take would
+        revert a change the user made, so the state is left for the caller to
+        reconcile. The answer is returned either way, for a caller that acts on
+        a refusal itself.
+        """
         payload = {
             "pvdid": 1,
             "id": 99,
             "cmd": "SEND_COMMAND",
-            "data": {"id": device.id, "commandJson": json_command},
+            "data": {"id": device.id, "commandJson": device.get_operation_state()},
         }
 
-        return await self._send_request_with_sid(payload)
+        resp = await self._send_request_with_sid(payload)
+        if isinstance(resp, dict):
+            data = resp.get(Attributes.DATA) or {}
+            if resp.get(Attributes.STATUS) != STATUS_SUCCESS or (
+                data.get(Attributes.RES) != STATUS_SUCCESS
+            ):
+                device.restore_operation_state()
+            else:
+                device.mark_operation_state_confirmed()
+
+        return resp
 
     async def get_events(self, device: ElectraAirConditioner) -> list[ElectraEvent]:
         """Return the device's server-side timers.
