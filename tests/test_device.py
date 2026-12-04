@@ -490,3 +490,56 @@ def test_restore_operation_state_puts_the_whole_state_back() -> None:
     assert ac.get_temperature() == 22
     assert ac.get_shabat_mode() is False
     assert "FANSPD" not in json.loads(ac.get_operation_state())["OPER"]
+
+
+def test_confirmed_mode_is_the_one_the_cloud_reported() -> None:
+    ac = _ac({"AC_MODE": "HEAT", "SPT": "22"})
+
+    assert ac.get_confirmed_mode() == "HEAT"
+
+
+def test_confirmed_mode_is_none_when_the_confirmed_state_carries_none() -> None:
+    """A unit that is off reports no mode, so no mode is confirmed.
+
+    ``get_last_mode()`` still answers with the last mode the unit was seen
+    running in, which is what turning it on restores, but that is not a mode the
+    cloud said the unit is in - which is the question a caller that has to know
+    whether a mode change landed asks.
+    """
+    ac = _ac({"AC_MODE": "STBY", "SPT": "22"}, {"O_ODU_MODE": "COOL"})
+
+    assert ac.get_confirmed_mode() is None
+    assert ac.get_last_mode() == "COOL"
+
+
+def test_confirmed_mode_ignores_a_mode_a_command_set() -> None:
+    ac = _ac({"AC_MODE": "COOL", "SPT": "22"})
+    ac.set_mode("HEAT")
+
+    assert ac.get_mode() == "HEAT"
+    assert ac.get_confirmed_mode() == "COOL"
+
+
+def test_confirmed_mode_follows_the_state_a_write_confirmed() -> None:
+    ac = _ac({"AC_MODE": "COOL", "SPT": "22"})
+    ac.set_mode("HEAT")
+    ac.mark_operation_state_confirmed()
+
+    assert ac.get_confirmed_mode() == "HEAT"
+
+
+def test_confirmed_mode_is_none_before_a_state_is_confirmed() -> None:
+    ac = ElectraAirConditioner(_device_record())
+
+    assert ac.get_confirmed_mode() is None
+
+
+def test_confirmed_mode_is_none_after_a_refused_write_put_the_state_back() -> None:
+    """The mode a refusal put back is the confirmed one, not the refused one."""
+    ac = _ac({"AC_MODE": "STBY", "SPT": "22"}, {"O_ODU_MODE": "COOL"})
+    ac.set_mode("HEAT")
+
+    ac.restore_operation_state()
+
+    assert ac.get_mode() == "STBY"
+    assert ac.get_confirmed_mode() is None

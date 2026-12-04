@@ -8,7 +8,7 @@ from json import JSONDecodeError
 import pytest
 from aiohttp import ClientError
 
-from electrasmart.api import ElectraAPI, ElectraApiError
+from electrasmart.api import ElectraAPI, ElectraApiError, WriteOutcome, WriteResult
 from electrasmart.device import ElectraAirConditioner
 from electrasmart.event import ElectraEvent
 
@@ -320,12 +320,13 @@ def test_get_last_telemetry_updates_the_device(monkeypatch) -> None:
 
 
 def test_set_state_sends_the_operation_state(monkeypatch) -> None:
-    api, sent = _api_returning(monkeypatch, {"status": 0})
+    api, sent = _api_returning(monkeypatch, {"status": 0, "data": {"res": 0}})
     device = _device()
 
     result = asyncio.run(api.set_state(device))
 
-    assert result == {"status": 0}
+    assert result.outcome is WriteOutcome.ACCEPTED
+    assert result.response == {"status": 0, "data": {"res": 0}}
     assert sent[0]["cmd"] == "SEND_COMMAND"
     assert sent[0]["data"] == {
         "id": "1234123456",
@@ -346,8 +347,9 @@ def test_set_state_puts_the_state_back_when_the_cloud_refuses_it(
     device.set_temperature(25)
     device.set_shabat_mode(True)
 
-    asyncio.run(api.set_state(device))
+    result = asyncio.run(api.set_state(device))
 
+    assert result.outcome is WriteOutcome.REFUSED
     assert json.loads(sent[0]["data"]["commandJson"])["OPER"]["SPT"] == "25"
     assert device.get_temperature() == 22
     assert device.get_shabat_mode() is False
@@ -359,7 +361,7 @@ def test_set_state_keeps_the_change_when_the_cloud_takes_it(monkeypatch) -> None
     device = _device_with_state()
     device.set_temperature(25)
 
-    asyncio.run(api.set_state(device))
+    assert asyncio.run(api.set_state(device)).outcome is WriteOutcome.ACCEPTED
 
     assert device.get_temperature() == 25
 
@@ -375,19 +377,56 @@ def test_set_state_keeps_the_change_when_the_cloud_takes_it(monkeypatch) -> None
     assert device.get_shabat_mode() is False
 
 
-def test_set_state_keeps_the_change_when_the_answer_never_came(monkeypatch) -> None:
-    """An answer that never arrived cannot tell whether the write landed.
+@pytest.mark.parametrize("response", [None, {"status": True, "data": {"res": 0}}])
+def test_set_state_keeps_the_change_when_the_answer_is_unreadable(
+    monkeypatch, response
+) -> None:
+    """An answer that says nothing cannot tell whether the write landed.
 
     Putting the state back would revert a change the cloud may well have taken,
-    so an unreadable body is left alone for the caller to reconcile.
+    so an unreadable body - one that never arrived, or one whose code is not a
+    code this contract defines - is left alone for the caller to reconcile. A
+    code of the wrong shape is not a refusal: nothing in it says the cloud
+    turned the write down.
     """
-    api, _ = _api_returning(monkeypatch, None)
+    api, _ = _api_returning(monkeypatch, response)
     device = _device_with_state()
     device.set_temperature(25)
 
-    assert asyncio.run(api.set_state(device)) is None
+    result = asyncio.run(api.set_state(device))
 
+    assert result.outcome is WriteOutcome.UNREADABLE
+    assert result.response == response
     assert device.get_temperature() == 25
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ({"status": 0, "data": {"res": 0}}, WriteOutcome.ACCEPTED),
+        ({"status": 0, "data": {"res": 1}}, WriteOutcome.REFUSED),
+        ({"status": 1, "data": {"res": 0}}, WriteOutcome.REFUSED),
+        # A refusal at the top level needs no per-request code to be one.
+        ({"status": 1}, WriteOutcome.REFUSED),
+        # A code that is not one this contract defines is not a refusal.
+        ({"status": True, "data": {"res": 0}}, WriteOutcome.UNREADABLE),
+        ({"status": 0, "data": {"res": True}}, WriteOutcome.UNREADABLE),
+        ({"status": "0", "data": {"res": 0}}, WriteOutcome.UNREADABLE),
+        ({"status": 0}, WriteOutcome.UNREADABLE),
+        ({"status": 0, "data": {}}, WriteOutcome.UNREADABLE),
+        ({"status": 0, "data": None}, WriteOutcome.UNREADABLE),
+        ({"status": 0, "data": {"res": 0, "res_desc": "done"}}, WriteOutcome.ACCEPTED),
+        (None, WriteOutcome.UNREADABLE),
+        ([], WriteOutcome.UNREADABLE),
+        ("refused", WriteOutcome.UNREADABLE),
+    ],
+)
+def test_the_outcome_is_read_out_of_the_answer(response, expected) -> None:
+    """The one classification both the library and its callers act on."""
+    result = WriteResult.from_response(response)
+
+    assert result.outcome is expected
+    assert result.response == response
 
 
 def _api_answering_each_call(
@@ -491,11 +530,14 @@ def test_an_unreadable_body_is_returned_without_a_retry(monkeypatch) -> None:
 
 
 def test_set_state_replays_a_refused_command(monkeypatch) -> None:
-    api, sent, _ = _api_answering_each_call(monkeypatch, [{"status": 1}, {"status": 0}])
+    api, sent, _ = _api_answering_each_call(
+        monkeypatch, [{"status": 1}, {"status": 0, "data": {"res": 0}}]
+    )
 
     result = asyncio.run(api.set_state(_device()))
 
-    assert result == {"status": 0}
+    assert result.outcome is WriteOutcome.ACCEPTED
+    assert result.response == {"status": 0, "data": {"res": 0}}
     assert [payload["sid"] for payload in sent] == [None, "renewed-sid"]
 
 

@@ -59,7 +59,8 @@ async def main() -> None:
         ac.set_mode(OperationMode.MODE_COOL)
         ac.set_temperature(22)
         ac.set_fan_speed(OperationMode.FAN_SPEED_HIGH)
-        await api.set_state(ac)  # push the new state to the A/C
+        result = await api.set_state(ac)  # push the new state to the A/C
+        print(result.outcome)  # accepted / refused / unreadable
 
 
 asyncio.run(main())
@@ -68,6 +69,13 @@ asyncio.run(main())
 Network failures and API-level errors raise `ElectraApiError`. An account the
 vendor has locked out raises `ElectraIntruderLockoutError`, a subclass of it,
 which nothing but signing in again will clear.
+
+`set_state()` reports what the cloud made of the write as a `WriteResult`:
+`WriteOutcome.ACCEPTED` (it took it), `REFUSED` (it turned it down, and the
+state goes back to the one it last confirmed) or `UNREADABLE` (the answer
+carries no code this contract defines, or never arrived). An unreadable answer
+does not say the write did not land, so reconcile it with `get_last_telemtry()`
+rather than undoing it.
 
 ## Changelog
 

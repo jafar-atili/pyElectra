@@ -18,6 +18,7 @@ from .const import (
     STATUS_SUCCESS,
     Attributes,
 )
+from .outcome import WriteOutcome, WriteResult
 
 logger = getLogger(__name__)
 
@@ -268,8 +269,8 @@ class ElectraAPI:
         else:
             ac.update_operation_states(resp[Attributes.DATA])
 
-    async def set_state(self, device: ElectraAirConditioner) -> dict[str, Any]:
-        """Send the operation state of a device and report the answer.
+    async def set_state(self, device: ElectraAirConditioner) -> WriteResult:
+        """Send the operation state of a device and report what came of it.
 
         A write the cloud refuses would leave the value the caller set on the
         device, and the whole state is sent by every command, so the next write
@@ -281,8 +282,11 @@ class ElectraAPI:
         Only a refusal puts the state back. An answer that never arrived cannot
         tell whether the cloud took the write, and undoing one it did take would
         revert a change the user made, so the state is left for the caller to
-        reconcile. The answer is returned either way, for a caller that acts on
-        a refusal itself.
+        reconcile.
+
+        The outcome and the answer it was read from are returned either way, so
+        a caller that acts on a refusal itself - or on an answer it cannot read
+        - has both without repeating the classification this method makes.
         """
         payload = {
             "pvdid": 1,
@@ -291,17 +295,13 @@ class ElectraAPI:
             "data": {"id": device.id, "commandJson": device.get_operation_state()},
         }
 
-        resp = await self._send_request_with_sid(payload)
-        if isinstance(resp, dict):
-            data = resp.get(Attributes.DATA) or {}
-            if resp.get(Attributes.STATUS) != STATUS_SUCCESS or (
-                data.get(Attributes.RES) != STATUS_SUCCESS
-            ):
-                device.restore_operation_state()
-            else:
-                device.mark_operation_state_confirmed()
+        result = WriteResult.from_response(await self._send_request_with_sid(payload))
+        if result.outcome is WriteOutcome.REFUSED:
+            device.restore_operation_state()
+        elif result.outcome is WriteOutcome.ACCEPTED:
+            device.mark_operation_state_confirmed()
 
-        return resp
+        return result
 
     async def get_events(self, device: ElectraAirConditioner) -> list[ElectraEvent]:
         """Return the device's server-side timers.
