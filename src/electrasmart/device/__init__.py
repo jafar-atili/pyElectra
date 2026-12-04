@@ -44,6 +44,9 @@ class ElectraAirConditioner:
         # it on the floor.
         self.measurements: dict[str, Any] = {}
         self._oper_data: dict[str, str] = {}
+        # The last operation state the cloud is known to have confirmed, which
+        # is what a refused write is put back to.
+        self._confirmed_oper_data: dict[str, str] | None = None
 
     def is_disconnected(self, thresh_sec: int = 60) -> bool:
         return self._time_delta > thresh_sec
@@ -260,6 +263,7 @@ class ElectraAirConditioner:
             return
 
         self._oper_data = json.loads(oper)["OPER"]
+        self.mark_operation_state_confirmed()
         self._time_delta = data["timeDelta"]
         self.measurements = json.loads(diag_l2)["DIAG_L2"]
         # ``I_RAT``/``I_CALC_AT`` both report the room temperature; the
@@ -352,3 +356,29 @@ class ElectraAirConditioner:
             self._oper_data["AC_STSRC"] = "WI-FI"
 
         return json.dumps({"OPER": self._oper_data})
+
+    def mark_operation_state_confirmed(self) -> None:
+        """Remember the state the device carries as the cloud's own.
+
+        Telemetry brings one, and a write the cloud accepts confirms the one it
+        was sent, so this is the state to put back when a write is refused -
+        the caller cannot pass one in, because it has already changed the
+        device by the time the write is sent.
+        """
+        self._confirmed_oper_data = dict(self._oper_data)
+
+    def restore_operation_state(self, state: str | None = None) -> None:
+        """Put back an operation state this device carried.
+
+        With no argument the last confirmed state goes back, which is what a
+        refused write needs; with the string from :meth:`get_operation_state`
+        the state is put back field for field, which is what a caller holding
+        its own copy wants. Nothing is put back until a state has been
+        confirmed, rather than guessing one.
+        """
+        if state is None:
+            if self._confirmed_oper_data is not None:
+                self._oper_data = dict(self._confirmed_oper_data)
+            return
+
+        self._oper_data = json.loads(state)["OPER"]

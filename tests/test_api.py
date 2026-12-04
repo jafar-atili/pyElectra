@@ -27,6 +27,30 @@ def _device() -> ElectraAirConditioner:
     return ElectraAirConditioner(_device_record())
 
 
+def _device_with_state() -> ElectraAirConditioner:
+    """A device carrying the operation state a telemetry answer brings."""
+    device = _device()
+    device.update_operation_states(
+        {
+            "commandJson": {
+                "OPER": json.dumps(
+                    {
+                        "OPER": {
+                            "TURN_ON_OFF": "ON",
+                            "AC_MODE": "COOL",
+                            "SPT": "22",
+                            "SHABAT": "OFF",
+                        }
+                    }
+                ),
+                "DIAG_L2": json.dumps({"DIAG_L2": {"O_ODU_MODE": "COOL"}}),
+            },
+            "timeDelta": 5,
+        }
+    )
+    return device
+
+
 class _FakeResponse:
     """Stands in for the aiohttp response."""
 
@@ -307,6 +331,63 @@ def test_set_state_sends_the_operation_state(monkeypatch) -> None:
         "id": "1234123456",
         "commandJson": json.dumps({"OPER": {}}),
     }
+
+
+def test_set_state_puts_the_state_back_when_the_cloud_refuses_it(
+    monkeypatch,
+) -> None:
+    """A refused write does not stay in the state the device carries.
+
+    The whole state goes out with every command, so a value the cloud refused
+    would be sent again by the next write, whichever command that is.
+    """
+    api, sent = _api_returning(monkeypatch, {"status": 0, "data": {"res": 1}})
+    device = _device_with_state()
+    device.set_temperature(25)
+    device.set_shabat_mode(True)
+
+    asyncio.run(api.set_state(device))
+
+    assert json.loads(sent[0]["data"]["commandJson"])["OPER"]["SPT"] == "25"
+    assert device.get_temperature() == 22
+    assert device.get_shabat_mode() is False
+
+
+def test_set_state_keeps_the_change_when_the_cloud_takes_it(monkeypatch) -> None:
+    """An accepted write becomes the state a later refusal puts back."""
+    api, _ = _api_returning(monkeypatch, {"status": 0, "data": {"res": 0}})
+    device = _device_with_state()
+    device.set_temperature(25)
+
+    asyncio.run(api.set_state(device))
+
+    assert device.get_temperature() == 25
+
+    # The state the cloud took is the one the next refused write goes back to,
+    # not the one from before it.
+    api, _ = _api_returning(monkeypatch, {"status": 0, "data": {"res": 1}})
+    device.set_temperature(27)
+    device.set_shabat_mode(True)
+
+    asyncio.run(api.set_state(device))
+
+    assert device.get_temperature() == 25
+    assert device.get_shabat_mode() is False
+
+
+def test_set_state_keeps_the_change_when_the_answer_never_came(monkeypatch) -> None:
+    """An answer that never arrived cannot tell whether the write landed.
+
+    Putting the state back would revert a change the cloud may well have taken,
+    so an unreadable body is left alone for the caller to reconcile.
+    """
+    api, _ = _api_returning(monkeypatch, None)
+    device = _device_with_state()
+    device.set_temperature(25)
+
+    assert asyncio.run(api.set_state(device)) is None
+
+    assert device.get_temperature() == 25
 
 
 def _api_answering_each_call(

@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.2.16
+
+- Fixed: a write the cloud refused stayed on the device. Every command sends
+  the whole operation state, so a value the cloud refused was carried by the
+  next write - whichever command it belonged to - and could land later. The
+  state is now put back to the one the cloud last confirmed: the state the last
+  telemetry brought, or the one an accepted write was sent, which
+  `mark_operation_state_confirmed()` records. A caller holding its own copy can
+  put that back instead with the new
+  `ElectraAirConditioner.restore_operation_state()`.
+
+  Only a refusal puts the state back. An answer that never arrived cannot tell
+  whether the cloud took the write, and undoing one it did take would revert a
+  change the user made, so that state is left for the caller to reconcile.
+
 ## 1.2.15
 
 - Fixed: a legacy unit (no `TURN_ON_OFF` field) could not restore the mode it
