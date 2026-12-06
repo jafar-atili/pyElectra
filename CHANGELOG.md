@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.1.0
+
+- New: a write whose answer has not arrived stays askable. `set_state()` keeps
+  its request while it is outstanding - and after a caller that gave up has gone
+  with it - so `has_pending_write()` says whether a device still has a write in
+  flight, and `get_pending_write()` returns what the cloud made of it, waiting
+  for the answer when it has not arrived yet. A cancelled caller no longer
+  cancels the request, so the answer that eventually comes is not lost.
+
+  This is the question a caller cannot answer for itself: the cloud can apply a
+  request whose answer was lost, and a read of the telemetry cannot tell a write
+  that landed late from one that never landed at all. A device with an
+  outstanding write is therefore not a device to build the next command on.
+  What is kept is this client's own writes: a caller that discards the client
+  and builds another has no way to ask about a request the first one sent, so
+  the question is bounded by the client's lifetime.
+
 ## 2.0.0
 
 - **Breaking:** `set_state()` returns a `WriteResult` instead of the answer it
