@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.1
+
+- Fixed: a write could be forgotten while it was still outstanding. Writes of
+  one device share a single slot, and the older of two writes that overlapped
+  cleared that slot as it finished without checking whose it was, so
+  `has_pending_write()` reported no write pending while the newer write was
+  still awaiting its answer - the one state a caller must not build the next
+  command on. The slot is now cleared only by the write it holds.
+
 ## 2.1.0
 
 - New: a write whose answer has not arrived stays askable. `set_state()` keeps

@@ -885,3 +885,43 @@ def test_a_write_that_failed_after_its_caller_gave_up_reports_that(monkeypatch) 
     asyncio.run(_scenario())
 
     assert not api.has_pending_write(device)
+
+
+def test_a_finished_write_does_not_erase_a_newer_outstanding_one(monkeypatch) -> None:
+    """An older write finishing leaves a newer one of the same device pending.
+
+    Writes of one device share its slot, so a write must forget only its own
+    entry: popping the slot blindly would make the newer, still-outstanding
+    write look absent to `has_pending_write`.
+    """
+    api = _api_without_sid(monkeypatch)
+    sent: asyncio.Queue = asyncio.Queue()
+    released = [asyncio.Event(), asyncio.Event()]
+    calls = {"n": 0}
+
+    async def _send_request(payload: dict) -> dict:
+        index = calls["n"]
+        calls["n"] += 1
+        sent.put_nowait(index)
+        await released[index].wait()
+        return {"status": 0, "data": {"res": 0}}
+
+    monkeypatch.setattr(api, "_send_request", _send_request)
+    device = _device()
+
+    async def _scenario() -> bool:
+        older = asyncio.ensure_future(api.set_state(device))
+        assert await sent.get() == 0
+        newer = asyncio.ensure_future(api.set_state(device))
+        assert await sent.get() == 1
+
+        released[0].set()
+        await older  # the older write finishes while the newer is in flight
+
+        pending = api.has_pending_write(device)
+
+        released[1].set()
+        await newer
+        return pending
+
+    assert asyncio.run(_scenario()), "the newer write is still awaiting its answer"

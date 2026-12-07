@@ -378,11 +378,16 @@ class ElectraAPI:
         must not stop the request: the cloud may still apply it, and the answer
         it gives is what the next command has to be built on. The task is
         shielded for that, and forgotten once it has produced its outcome.
+
+        A write is forgotten only when the slot still holds it: writes of one
+        device that overlap - a newer one having taken the slot - must not be
+        erased by an older one finishing, or the newer write would look absent
+        while it is still awaiting its answer.
         """
         try:
             return await shield(task)
         finally:
-            if task.done():
+            if task.done() and self._pending_writes.get(device.id) is task:
                 self._pending_writes.pop(device.id, None)
 
     async def get_events(self, device: ElectraAirConditioner) -> list[ElectraEvent]:
