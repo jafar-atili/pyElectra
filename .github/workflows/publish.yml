@@ -8,13 +8,15 @@ on:
   workflow_dispatch:
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
   pypi-publish:
     name: Publish to PyPI
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -46,3 +48,47 @@ jobs:
         uses: pypa/gh-action-pypi-publish@v1.14.2
         with:
           skip-existing: true
+
+  github-release:
+    name: Create the GitHub release
+    needs: pypi-publish
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Take the release notes from the changelog
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          tag = os.environ["TAG_NAME"].removeprefix("v")
+          changelog = pathlib.Path("CHANGELOG.md").read_text()
+          heading = re.search(rf"^## {re.escape(tag)}\s*$", changelog, re.M)
+          if heading is None:
+              raise SystemExit(f"CHANGELOG.md has no '## {tag}' section to publish")
+
+          rest = changelog[heading.end():]
+          following = re.search(r"^## ", rest, re.M)
+          section = (rest[: following.start()] if following else rest).strip()
+          if not section:
+              raise SystemExit(f"the '## {tag}' section of CHANGELOG.md is empty")
+
+          pathlib.Path("release-notes.md").write_text(section + "\n")
+          print(section)
+          PY
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release edit "$TAG_NAME" --title "$TAG_NAME" --notes-file release-notes.md
+          else
+            gh release create "$TAG_NAME" --title "$TAG_NAME" --notes-file release-notes.md
+          fi
