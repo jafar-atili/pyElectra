@@ -120,6 +120,27 @@ def _api_with_send_request(monkeypatch, response) -> tuple[ElectraAPI, list]:
     return api, sent
 
 
+def _api_with_a_held_write(monkeypatch, response) -> tuple:
+    """An API object whose write request is not answered until the test says so.
+
+    Returns the API, an event that is set once the request has gone out, and the
+    event that releases its answer.
+    """
+    api = _api_without_sid(monkeypatch)
+    sent = asyncio.Event()
+    answered = asyncio.Event()
+
+    async def _send_request(payload: dict) -> dict:
+        sent.set()
+        await answered.wait()
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr(api, "_send_request", _send_request)
+    return api, sent, answered
+
+
 def _telemetry(oper: dict[str, str], diag: dict[str, str]) -> dict:
     return {
         "commandJson": {
@@ -790,3 +811,77 @@ def test_set_events_enabled_raises_when_the_cloud_reports_a_failure(
 
     with pytest.raises(ElectraApiError, match="Failed to set the events flag"):
         asyncio.run(api.set_events_enabled(_device(), False))
+
+
+def test_no_write_is_pending_before_one_is_sent(monkeypatch) -> None:
+    api, _ = _api_returning(monkeypatch, {"status": 0, "data": {"res": 0}})
+
+    assert not api.has_pending_write(_device())
+    assert asyncio.run(api.get_pending_write(_device())) is None
+
+
+def test_an_answered_write_leaves_nothing_pending(monkeypatch) -> None:
+    api, _ = _api_returning(monkeypatch, {"status": 0, "data": {"res": 0}})
+    device = _device()
+
+    assert asyncio.run(api.set_state(device)).outcome is WriteOutcome.ACCEPTED
+
+    assert not api.has_pending_write(device)
+    assert asyncio.run(api.get_pending_write(device)) is None
+
+
+def test_a_write_whose_caller_gave_up_stays_askable(monkeypatch) -> None:
+    """The request outlives the caller that stopped waiting for it.
+
+    The cloud can apply a write whose answer was lost, so a caller that gave up
+    - a cancelled command, or a timeout of its own - must not stop the request:
+    what it eventually answers is what the next command is built on.
+    """
+    api, sent, answered = _api_with_a_held_write(
+        monkeypatch, {"status": 0, "data": {"res": 0}}
+    )
+    device = _device()
+
+    async def _scenario() -> WriteResult | None:
+        caller = asyncio.ensure_future(api.set_state(device))
+        await sent.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        assert api.has_pending_write(device), "the write must outlive its caller"
+
+        answered.set()
+        return await api.get_pending_write(device)
+
+    result = asyncio.run(_scenario())
+
+    assert result is not None
+    assert result.outcome is WriteOutcome.ACCEPTED
+    assert not api.has_pending_write(device)
+    assert asyncio.run(api.get_pending_write(device)) is None
+
+
+def test_a_write_that_failed_after_its_caller_gave_up_reports_that(monkeypatch) -> None:
+    """An unresolved write ends as the failure it met, not as silence.
+
+    The session gives up on a request eventually, so a caller that comes back
+    for the outcome is told the write failed rather than left waiting forever.
+    """
+    api, sent, answered = _api_with_a_held_write(monkeypatch, ElectraApiError("gone"))
+    device = _device()
+
+    async def _scenario() -> None:
+        caller = asyncio.ensure_future(api.set_state(device))
+        await sent.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        answered.set()
+        with pytest.raises(ElectraApiError):
+            await api.get_pending_write(device)
+
+    asyncio.run(_scenario())
+
+    assert not api.has_pending_write(device)

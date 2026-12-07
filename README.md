@@ -77,6 +77,15 @@ carries no code this contract defines, or never arrived). An unreadable answer
 does not say the write did not land, so reconcile it with `get_last_telemtry()`
 rather than undoing it.
 
+A write whose answer was lost is kept, because the cloud can apply it after the
+answer should have arrived. `api.has_pending_write(ac)` is true while that
+request is still outstanding - including after the caller that sent it was
+cancelled, which no longer cancels the request - and
+`await api.get_pending_write(ac)` returns what the cloud made of it, waiting for
+the answer when it has not arrived yet, raising the failure the request met, and
+`None` when there is no such write. Ask it before the next command of that
+device is built on what the device carries.
+
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md). Notable in 1.2.5:

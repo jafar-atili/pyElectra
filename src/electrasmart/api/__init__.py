@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import builtins
-from asyncio import TaskGroup
+from asyncio import Task, TaskGroup, create_task, shield
 from datetime import UTC, datetime
 from json import JSONDecodeError, loads
 from logging import getLogger
@@ -36,6 +36,18 @@ class ElectraIntruderLockoutError(ElectraApiError):
     """
 
 
+def _retrieve_outcome(task: Task[WriteResult]) -> None:
+    """Mark a finished write's outcome as taken, without consuming it.
+
+    A write nobody asks about - a caller that gave up on it, and no
+    reconciliation after that - would otherwise fail as "exception was never
+    retrieved" in the loop's log. Taking it here only marks it seen: awaiting
+    the task later still raises whatever it failed with.
+    """
+    if not task.cancelled():
+        task.exception()
+
+
 class ElectraAPI:
     def __init__(
         self,
@@ -52,6 +64,9 @@ class ElectraAPI:
         self._session = websession
         self._phone_number = None
         self._devices: list[ElectraAirConditioner] = []
+        # The writes of this client whose answer is still outstanding, by device
+        # id - including the ones whose caller gave up. See ``set_state()``.
+        self._pending_writes: dict[Any, Task[WriteResult]] = {}
 
         logger.debug("Initialized Electra API object")
 
@@ -287,7 +302,58 @@ class ElectraAPI:
         The outcome and the answer it was read from are returned either way, so
         a caller that acts on a refusal itself - or on an answer it cannot read
         - has both without repeating the classification this method makes.
+
+        The request stays askable while its answer is outstanding, and after a
+        caller that gave up has gone with it: the cloud can apply a write whose
+        answer was lost, so the next command of that device is expected to ask
+        :meth:`get_pending_write` what came of it before it is built on what the
+        device carries. What the write does to the device - a refusal putting
+        its state back, an acceptance confirming it - happens when the answer
+        arrives, whether or not a caller is still waiting for it.
         """
+        task = create_task(self._write_operation_state(device))
+        self._pending_writes[device.id] = task
+        task.add_done_callback(_retrieve_outcome)
+
+        return await self._await_write(device, task)
+
+    def has_pending_write(self, device: ElectraAirConditioner) -> bool:
+        """Return whether a write of this device is still waiting for an answer.
+
+        A request that has not answered is still a request the cloud may apply,
+        so a device with one is not a device to build the next command on. A
+        write whose answer has arrived but was never taken is no longer pending;
+        :meth:`get_pending_write` still returns it.
+        """
+        task = self._pending_writes.get(device.id)
+        return task is not None and not task.done()
+
+    async def get_pending_write(
+        self, device: ElectraAirConditioner
+    ) -> WriteResult | None:
+        """Return what came of a write of this device that nobody has taken yet.
+
+        A write stays askable while it is outstanding and once it has finished:
+        a caller that was cancelled, or that stopped waiting on a timeout of its
+        own, still learns what the cloud made of it - waiting for the answer
+        when it has not arrived yet. It fails with what the write failed with, so
+        an unresolved request ends here as ``ElectraApiError`` once the session
+        gives up on it, and ``None`` means there is no such write.
+
+        Only this client's writes are here: a caller that discards the client
+        and builds another has no way to ask, which is why the write is not
+        followed by anything else.
+        """
+        task = self._pending_writes.get(device.id)
+        if task is None:
+            return None
+
+        return await self._await_write(device, task)
+
+    async def _write_operation_state(
+        self, device: ElectraAirConditioner
+    ) -> WriteResult:
+        """Send the whole operation state and classify the answer."""
         payload = {
             "pvdid": 1,
             "id": 99,
@@ -302,6 +368,22 @@ class ElectraAPI:
             device.mark_operation_state_confirmed()
 
         return result
+
+    async def _await_write(
+        self, device: ElectraAirConditioner, task: Task[WriteResult]
+    ) -> WriteResult:
+        """Wait for a write's outcome without letting this caller stop the write.
+
+        A caller that gives up - its own cancellation, or a timeout it imposed -
+        must not stop the request: the cloud may still apply it, and the answer
+        it gives is what the next command has to be built on. The task is
+        shielded for that, and forgotten once it has produced its outcome.
+        """
+        try:
+            return await shield(task)
+        finally:
+            if task.done():
+                self._pending_writes.pop(device.id, None)
 
     async def get_events(self, device: ElectraAirConditioner) -> list[ElectraEvent]:
         """Return the device's server-side timers.
