@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import builtins
-from asyncio import Task, TaskGroup, create_task, shield
+from asyncio import Task, TaskGroup, create_task, shield, sleep
 from datetime import UTC, datetime
+from functools import partial
 from json import JSONDecodeError, loads
 from logging import getLogger
+from time import monotonic
 from typing import Any
 
 from aiohttp import ClientError, ClientSession
@@ -14,6 +16,7 @@ from electrasmart.event import ElectraEvent, validate_time
 
 from .const import (
     DELAY_BETWEEM_SID_REQUESTS,
+    SETTLE_DELAY,
     SID_EXPIRATION,
     STATUS_SUCCESS,
     Attributes,
@@ -36,16 +39,164 @@ class ElectraIntruderLockoutError(ElectraApiError):
     """
 
 
-def _retrieve_outcome(task: Task[WriteResult]) -> None:
-    """Mark a finished write's outcome as taken, without consuming it.
+class WriteRegistry:
+    """The writes of an account whose outcomes have not been taken yet.
 
-    A write nobody asks about - a caller that gave up on it, and no
-    reconciliation after that - would otherwise fail as "exception was never
-    retrieved" in the loop's log. Taking it here only marks it seen: awaiting
-    the task later still raises whatever it failed with.
+    A write outlives the client that sent it: the cloud can apply a request
+    whose answer was lost, and a caller that builds another client - a Home
+    Assistant entry reloading, say - still has to know what became of it, and
+    the state the API serves for its device lags behind it either way. One
+    registry per account, handed to every client the caller builds, is what
+    carries that across: the client that follows answers for the writes of the
+    one it replaced.
+
+    A caller that keeps none gets a registry of its own with its client, which
+    is what a caller that never replaces one needs.
     """
-    if not task.cancelled():
-        task.exception()
+
+    def __init__(self) -> None:
+        # The writes whose answer is still outstanding, by device id -
+        # including the ones whose caller gave up.
+        self._pending: dict[Any, Task[WriteResult]] = {}
+        # When the last write of each device was answered, by device id, on the
+        # monotonic clock: the API serves the state from before a write for
+        # SETTLE_DELAY after its answer. See ``is_settled()``.
+        self._settled_at: dict[Any, float] = {}
+
+    async def write(self, device_id: Any, task: Task[WriteResult]) -> WriteResult:
+        """Take a write a client just sent, and wait for what came of it.
+
+        The task is kept while its answer is outstanding - including after the
+        caller that sent it gives up, which is why it is shielded here - and
+        forgotten once the outcome has been taken. It is forgotten only when the
+        slot still holds it: writes of one device that overlap - a newer one
+        having taken the slot - must not be erased by an older one finishing, or
+        the newer write would look absent while it is still awaiting its answer.
+        """
+        self._pending[device_id] = task
+        task.add_done_callback(partial(self._finished, device_id))
+
+        return await self._await(device_id, task)
+
+    def _finished(self, device_id: Any, task: Task[WriteResult]) -> None:
+        """Note when a write was answered, and mark its outcome as taken.
+
+        A write nobody asks about - a caller that gave up on it, and no
+        reconciliation after that - would otherwise fail as "exception was never
+        retrieved" in the loop's log. Taking it here only marks it seen: awaiting
+        the task later still raises whatever it failed with.
+
+        The time is what ``is_settled()`` counts the API's lag from, so it is
+        recorded for every write, asked about or not.
+        """
+        self._settled_at[device_id] = monotonic()
+        if not task.cancelled():
+            task.exception()
+
+    def has_pending(self, device_id: Any) -> bool:
+        """Return whether a write of this device is still waiting for an answer.
+
+        A request that has not answered is still a request the cloud may apply,
+        so a device with one is not a device to build the next command on. A
+        write whose answer has arrived but was never taken is no longer pending;
+        ``take()`` still returns it.
+        """
+        task = self._pending.get(device_id)
+        return task is not None and not task.done()
+
+    async def take(self, device_id: Any) -> WriteResult | None:
+        """Return what came of a write of this device nobody has taken yet.
+
+        A write stays askable while it is outstanding and once it has finished:
+        a caller that was cancelled, or that stopped waiting on a timeout of its
+        own, still learns what the cloud made of it - waiting for the answer
+        when it has not arrived yet. It fails with what the write failed with, so
+        an unresolved request ends here as ``ElectraApiError`` once the session
+        gives up on it, and ``None`` means there is no such write.
+
+        What the answer means for the state of the device is ``is_settled()``'s
+        to say, not this method's.
+        """
+        task = self._pending.get(device_id)
+        if task is None:
+            return None
+
+        return await self._await(device_id, task)
+
+    async def _await(self, device_id: Any, task: Task[WriteResult]) -> WriteResult:
+        """Wait for a write's outcome without letting this caller stop the write.
+
+        A caller that gives up - its own cancellation, or a timeout it imposed -
+        must not stop the request: the cloud may still apply it, and the answer
+        it gives is what the next command has to be built on. The task is
+        shielded for that, and forgotten once it has produced its outcome.
+
+        A write is forgotten only when the slot still holds it: writes of one
+        device that overlap - a newer one having taken the slot - must not be
+        erased by an older one finishing, or the newer write would look absent
+        while it is still awaiting its answer.
+        """
+        try:
+            return await shield(task)
+        finally:
+            if task.done() and self._pending.get(device_id) is task:
+                self._pending.pop(device_id, None)
+
+    def is_settled(self, device_id: Any) -> bool:
+        """Return whether the state the API serves for this device is current.
+
+        False while a write of it is still waiting for an answer, and while the
+        API is still serving the state from before a write it has answered -
+        what a fetch in either time brings back is the state that write
+        replaced, not the one it left.
+        """
+        if self.has_pending(device_id):
+            return False
+
+        settled_at = self._settled_at.get(device_id)
+        return settled_at is None or monotonic() - settled_at >= SETTLE_DELAY
+
+    async def settle(self, device_id: Any) -> WriteResult | None:
+        """Wait for a device's write to be answered and for the API to catch up.
+
+        Returns what came of the write, or ``None`` when the device has none -
+        once the state the API serves for it is the one the write left behind.
+        What a fetch returns after this is that state, so a caller can read the
+        device back, or build its next command on what it carries, without
+        guessing a window of its own.
+        """
+        result = await self.take(device_id)
+        settled_at = self._settled_at.get(device_id)
+        if settled_at is not None:
+            await self._wait(settled_at)
+
+        return result
+
+    async def settle_all(self) -> None:
+        """Wait for every write in this registry to be answered and to land.
+
+        A caller that is about to hand the account to another client - or to
+        drop this one - settles here first: a write still in flight would have
+        no one left to report it, and the state the API serves for its device is
+        the one from before it until it has had ``SETTLE_DELAY`` to be applied.
+        After this returns, a client built in this one's place reads the state
+        every write left behind, and has nothing of it to ask about.
+        """
+        for task in list(self._pending.values()):
+            try:
+                await shield(task)
+            except ElectraApiError as err:
+                # The request died without an answer, which leaves the state of
+                # its device as unresolved as it was.
+                logger.debug("A write was never answered: %s", err)
+
+        await self._wait(max(self._settled_at.values(), default=0.0))
+
+    async def _wait(self, settled_at: float) -> None:
+        """Wait out what is left of the API's lag behind a settled write."""
+        deadline = settled_at + SETTLE_DELAY
+        if deadline > monotonic():
+            await sleep(deadline - monotonic())
 
 
 class ElectraAPI:
@@ -54,7 +205,16 @@ class ElectraAPI:
         websession: ClientSession,
         imei: str | None = None,
         token: str | None = None,
+        writes: WriteRegistry | None = None,
     ) -> None:
+        """Initialize the client.
+
+        ``writes`` is the registry of the account this client writes to: a
+        caller that builds another client for the same account - after a reload,
+        say - hands it the same registry, so the client that follows answers for
+        the writes this one sent. A caller that never replaces its client gets a
+        registry of its own here.
+        """
         self._base_url = "https://app.ecpiot.co.il/mobile/mobilecommand"
         self._sid = None
         self._imei = imei
@@ -64,9 +224,7 @@ class ElectraAPI:
         self._session = websession
         self._phone_number = None
         self._devices: list[ElectraAirConditioner] = []
-        # The writes of this client whose answer is still outstanding, by device
-        # id - including the ones whose caller gave up. See ``set_state()``.
-        self._pending_writes: dict[Any, Task[WriteResult]] = {}
+        self._writes = WriteRegistry() if writes is None else writes
 
         logger.debug("Initialized Electra API object")
 
@@ -305,17 +463,16 @@ class ElectraAPI:
 
         The request stays askable while its answer is outstanding, and after a
         caller that gave up has gone with it: the cloud can apply a write whose
-        answer was lost, so the next command of that device is expected to ask
-        :meth:`get_pending_write` what came of it before it is built on what the
-        device carries. What the write does to the device - a refusal putting
-        its state back, an acceptance confirming it - happens when the answer
-        arrives, whether or not a caller is still waiting for it.
+        answer was lost, so the next command of that device is expected to
+        :meth:`settle` it - or ask :meth:`get_pending_write` what came of it -
+        before it is built on what the device carries. What the write does to
+        the device - a refusal putting its state back, an acceptance confirming
+        it - happens when the answer arrives, whether or not a caller is still
+        waiting for it.
         """
         task = create_task(self._write_operation_state(device))
-        self._pending_writes[device.id] = task
-        task.add_done_callback(_retrieve_outcome)
 
-        return await self._await_write(device, task)
+        return await self._writes.write(device.id, task)
 
     def has_pending_write(self, device: ElectraAirConditioner) -> bool:
         """Return whether a write of this device is still waiting for an answer.
@@ -324,9 +481,11 @@ class ElectraAPI:
         so a device with one is not a device to build the next command on. A
         write whose answer has arrived but was never taken is no longer pending;
         :meth:`get_pending_write` still returns it.
+
+        The writes are the account's rather than this client's, so this reports
+        what the registry holds, whoever sent it.
         """
-        task = self._pending_writes.get(device.id)
-        return task is not None and not task.done()
+        return self._writes.has_pending(device.id)
 
     async def get_pending_write(
         self, device: ElectraAirConditioner
@@ -340,15 +499,46 @@ class ElectraAPI:
         an unresolved request ends here as ``ElectraApiError`` once the session
         gives up on it, and ``None`` means there is no such write.
 
-        Only this client's writes are here: a caller that discards the client
-        and builds another has no way to ask, which is why the write is not
-        followed by anything else.
+        Only this account's writes are here, so a caller that keeps no registry
+        between clients has no way to ask after replacing one -
+        :meth:`settle_pending_writes` is what it settles them with first. What
+        the answer means for the state of the device is :meth:`state_is_settled`'s
+        to say, not this method's.
         """
-        task = self._pending_writes.get(device.id)
-        if task is None:
-            return None
+        return await self._writes.take(device.id)
 
-        return await self._await_write(device, task)
+    def state_is_settled(self, device: ElectraAirConditioner) -> bool:
+        """Return whether the state the API serves for this device is current.
+
+        False while a write of it is still waiting for an answer, and while the
+        API is still serving the state from before a write it has answered -
+        what a fetch in either time brings back is the state that write
+        replaced, not the one it left.
+        """
+        return self._writes.is_settled(device.id)
+
+    async def settle(self, device: ElectraAirConditioner) -> WriteResult | None:
+        """Wait for a device's write to be answered and for the API to catch up.
+
+        Returns what came of the write, or ``None`` when the device has none -
+        once the state the API serves for it is the one the write left behind.
+        What a fetch returns after this is that state, so a caller can read the
+        device back, or build its next command on what it carries, without
+        guessing a window of its own.
+        """
+        return await self._writes.settle(device.id)
+
+    async def settle_pending_writes(self) -> None:
+        """Wait for every write of the account to be answered and to land.
+
+        A caller that is about to hand the account to another client - or to
+        drop this one - settles here first: a write still in flight would have
+        no one left to report it, and the state the API serves for its device is
+        the one from before it until it has had ``SETTLE_DELAY`` to be applied.
+        After this returns, a client built in this one's place reads the state
+        every write left behind, and has nothing of it to ask about.
+        """
+        await self._writes.settle_all()
 
     async def _write_operation_state(
         self, device: ElectraAirConditioner
@@ -368,27 +558,6 @@ class ElectraAPI:
             device.mark_operation_state_confirmed()
 
         return result
-
-    async def _await_write(
-        self, device: ElectraAirConditioner, task: Task[WriteResult]
-    ) -> WriteResult:
-        """Wait for a write's outcome without letting this caller stop the write.
-
-        A caller that gives up - its own cancellation, or a timeout it imposed -
-        must not stop the request: the cloud may still apply it, and the answer
-        it gives is what the next command has to be built on. The task is
-        shielded for that, and forgotten once it has produced its outcome.
-
-        A write is forgotten only when the slot still holds it: writes of one
-        device that overlap - a newer one having taken the slot - must not be
-        erased by an older one finishing, or the newer write would look absent
-        while it is still awaiting its answer.
-        """
-        try:
-            return await shield(task)
-        finally:
-            if task.done() and self._pending_writes.get(device.id) is task:
-                self._pending_writes.pop(device.id, None)
 
     async def get_events(self, device: ElectraAirConditioner) -> list[ElectraEvent]:
         """Return the device's server-side timers.

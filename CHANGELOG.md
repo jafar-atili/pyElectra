@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.2.0
+
+- New: the client says when the state it serves has caught up with a write.
+  `state_is_settled()` is False while a write of a device is outstanding and
+  while the API is still serving the state from before one it has answered - it
+  keeps doing that for `SETTLE_DELAY`, which the library owns from here, so a
+  caller no longer has to know that window itself. `settle()` waits for a
+  device's write to be answered and for that lag to pass, so what a fetch
+  returns after it is the state the write left behind.
+- New: `WriteRegistry` is the account's record of the writes whose outcomes have
+  not been taken, and `ElectraAPI` takes one as its `writes` argument. A write
+  belongs to the account rather than to the client that sent it, so a caller
+  that replaces its client hands the same registry to the new one and the new
+  client answers for the write - which is what an integration does instead of
+  keeping the client that sent it alive to ask about it later. A client built
+  without a registry keeps one of its own.
+- New: `settle_pending_writes()` waits for every write in the registry to be
+  answered and to land. A caller that is about to hand the account to another
+  client - or to drop this one - settles here first, so nothing is left in
+  flight or lagging behind for the one that follows.
+
 ## 2.1.1
 
 - Fixed: a write could be forgotten while it was still outstanding. Writes of
