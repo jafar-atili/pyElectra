@@ -8,7 +8,14 @@ from json import JSONDecodeError
 import pytest
 from aiohttp import ClientError
 
-from electrasmart.api import ElectraAPI, ElectraApiError, WriteOutcome, WriteResult
+from electrasmart.api import (
+    ElectraAPI,
+    ElectraApiError,
+    WriteOutcome,
+    WriteRegistry,
+    WriteResult,
+)
+from electrasmart.api.const import SETTLE_DELAY
 from electrasmart.device import ElectraAirConditioner
 from electrasmart.event import ElectraEvent
 
@@ -79,10 +86,13 @@ class _FakeSession:
         return self._response
 
 
-def _api_without_sid(monkeypatch) -> ElectraAPI:
+def _api_without_sid(monkeypatch, writes: WriteRegistry | None = None) -> ElectraAPI:
     """An API object whose session ID lookup never reaches the network."""
     api = ElectraAPI(  # type: ignore[arg-type]
-        websession=None, imei="2b95000012345678", token="a-token"
+        websession=None,
+        imei="2b95000012345678",
+        token="a-token",
+        writes=writes,
     )
 
     async def _get_sid(force: bool = False) -> None:
@@ -925,3 +935,274 @@ def test_a_finished_write_does_not_erase_a_newer_outstanding_one(monkeypatch) ->
         return pending
 
     assert asyncio.run(_scenario()), "the newer write is still awaiting its answer"
+
+
+def test_the_state_of_a_device_with_no_write_is_settled(monkeypatch) -> None:
+    """A device nobody wrote to has nothing to catch up with."""
+    api, _ = _api_returning(monkeypatch, {"status": 0, "data": {"res": 0}})
+
+    assert api.state_is_settled(_device())
+
+
+def test_the_state_is_not_settled_while_a_write_is_outstanding(monkeypatch) -> None:
+    """What a fetch brings back while a write is out is the state it replaced."""
+    api, sent, answered = _api_with_a_held_write(
+        monkeypatch, {"status": 0, "data": {"res": 0}}
+    )
+    device = _device()
+
+    async def _scenario() -> bool:
+        caller = asyncio.ensure_future(api.set_state(device))
+        await sent.wait()
+        outstanding = api.state_is_settled(device)
+
+        answered.set()
+        await caller
+        return outstanding
+
+    assert not asyncio.run(_scenario())
+
+
+def test_the_state_is_not_settled_until_the_api_has_caught_up(monkeypatch) -> None:
+    """The API keeps serving the state from before a write for `SETTLE_DELAY`.
+
+    The lag is the library's to know, so a caller asks whether the state has
+    caught up rather than timing a window of its own.
+    """
+    api, _ = _api_returning(monkeypatch, {"status": 0, "data": {"res": 0}})
+    device = _device()
+    clock = [1000.0]
+    monkeypatch.setattr("electrasmart.api.monotonic", lambda: clock[0])
+
+    assert asyncio.run(api.set_state(device)).outcome is WriteOutcome.ACCEPTED
+    assert not api.state_is_settled(device), "the answer has only just arrived"
+
+    clock[0] += SETTLE_DELAY
+    assert api.state_is_settled(device)
+
+
+def test_settle_waits_out_the_lag_and_reports_the_write(monkeypatch) -> None:
+    """Settling a device waits for its write and for the API's lag behind it.
+
+    What a fetch returns after `settle()` is the state the write left behind,
+    which is what lets a caller read the device back without a window of its
+    own - and without having to keep the client that sent the write.
+    """
+    api, sent, answered = _api_with_a_held_write(
+        monkeypatch, {"status": 0, "data": {"res": 0}}
+    )
+    device = _device()
+    clock = [1000.0]
+    waits: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        waits.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr("electrasmart.api.monotonic", lambda: clock[0])
+    monkeypatch.setattr("electrasmart.api.sleep", _sleep)
+
+    async def _scenario() -> WriteResult | None:
+        caller = asyncio.ensure_future(api.set_state(device))
+        await sent.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        answered.set()
+        return await api.settle(device)
+
+    result = asyncio.run(_scenario())
+
+    assert result is not None
+    assert result.outcome is WriteOutcome.ACCEPTED
+    assert waits == [SETTLE_DELAY]
+    assert api.state_is_settled(device)
+
+
+def test_settling_a_device_with_no_write_does_not_wait(monkeypatch) -> None:
+    """Nothing was written, so the state has nothing to catch up with."""
+    api, _ = _api_returning(monkeypatch, {"status": 0, "data": {"res": 0}})
+    waits: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        waits.append(delay)
+
+    monkeypatch.setattr("electrasmart.api.sleep", _sleep)
+
+    assert asyncio.run(api.settle(_device())) is None
+    assert waits == []
+
+
+def test_settling_every_write_waits_for_all_of_them(monkeypatch) -> None:
+    """Handing the account over waits for every write this client sent.
+
+    A client built in this one's place has no way to ask about them, so they are
+    all answered - and their lag waited out - before it takes over.
+    """
+    api = _api_without_sid(monkeypatch)
+    sent: asyncio.Queue = asyncio.Queue()
+    released = [asyncio.Event(), asyncio.Event()]
+    calls = {"n": 0}
+    clock = [1000.0]
+    waits: list[float] = []
+
+    async def _send_request(payload: dict) -> dict:
+        index = calls["n"]
+        calls["n"] += 1
+        sent.put_nowait(index)
+        await released[index].wait()
+        return {"status": 0, "data": {"res": 0}}
+
+    async def _sleep(delay: float) -> None:
+        waits.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr(api, "_send_request", _send_request)
+    monkeypatch.setattr("electrasmart.api.monotonic", lambda: clock[0])
+    monkeypatch.setattr("electrasmart.api.sleep", _sleep)
+
+    first = ElectraAirConditioner(_device_record())
+    second = ElectraAirConditioner(_device_record() | {"id": "6543214321"})
+
+    async def _scenario() -> None:
+        writes = [
+            asyncio.ensure_future(api.set_state(first)),
+            asyncio.ensure_future(api.set_state(second)),
+        ]
+        assert {await sent.get(), await sent.get()} == {0, 1}
+        for event in released:
+            event.set()
+        await asyncio.gather(*writes)
+
+        await api.settle_pending_writes()
+
+    asyncio.run(_scenario())
+
+    assert waits == [SETTLE_DELAY]
+    assert api.state_is_settled(first)
+    assert api.state_is_settled(second)
+
+
+def test_settling_every_write_reports_one_that_was_never_answered(monkeypatch) -> None:
+    """A write that died without an answer does not stop the handover.
+
+    Its device is left as unresolved as it was, which is what the caller that
+    follows has to read back.
+    """
+    api, sent, answered = _api_with_a_held_write(monkeypatch, ElectraApiError("gone"))
+    device = _device()
+    clock = [1000.0]
+    waits: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        waits.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr("electrasmart.api.monotonic", lambda: clock[0])
+    monkeypatch.setattr("electrasmart.api.sleep", _sleep)
+
+    async def _scenario() -> None:
+        caller = asyncio.ensure_future(api.set_state(device))
+        await sent.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        answered.set()
+        await api.settle_pending_writes()
+
+    asyncio.run(_scenario())
+
+    assert waits == [SETTLE_DELAY], "the state still lags behind the attempt"
+    assert not api.has_pending_write(device)
+
+
+def test_settling_every_write_without_writes_does_not_wait(monkeypatch) -> None:
+    """A client that never wrote has nothing to hand over."""
+    api, _ = _api_returning(monkeypatch, {"status": 0, "data": {"res": 0}})
+    waits: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        waits.append(delay)
+
+    monkeypatch.setattr("electrasmart.api.sleep", _sleep)
+
+    asyncio.run(api.settle_pending_writes())
+
+    assert waits == []
+
+
+def test_a_write_is_answered_by_the_client_that_replaces_its_own(monkeypatch) -> None:
+    """A write belongs to the account, not to the client that sent it.
+
+    The cloud can apply a request whose answer was lost, and a caller that
+    replaces its client - an entry reloading, say - still has to know what
+    became of it. A client built with the same registry answers for it, and
+    reports the state of that device as unsettled until it has.
+    """
+    writes = WriteRegistry()
+    api = _api_without_sid(monkeypatch, writes=writes)
+    sent = asyncio.Event()
+    answered = asyncio.Event()
+
+    async def _send_request(payload: dict) -> dict:
+        sent.set()
+        await answered.wait()
+        return {"status": 0, "data": {"res": 0}}
+
+    monkeypatch.setattr(api, "_send_request", _send_request)
+    device = _device()
+
+    async def _scenario() -> tuple[bool, WriteResult | None]:
+        caller = asyncio.ensure_future(api.set_state(device))
+        await sent.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        replacement = _api_without_sid(monkeypatch, writes=writes)
+        settled = replacement.state_is_settled(device)
+
+        answered.set()
+        return settled, await replacement.get_pending_write(device)
+
+    settled, result = asyncio.run(_scenario())
+
+    assert not settled, "the write is still the account's to report"
+    assert result is not None
+    assert result.outcome is WriteOutcome.ACCEPTED
+
+
+def test_a_client_built_without_the_registry_knows_nothing_of_the_write(
+    monkeypatch,
+) -> None:
+    """Handing the registry over is what carries a write across clients.
+
+    A client that is given none keeps its own, so a caller that wants a write
+    followed past the client that sent it has to pass the registry on.
+    """
+    api, sent, answered = _api_with_a_held_write(
+        monkeypatch, {"status": 0, "data": {"res": 0}}
+    )
+    device = _device()
+    other = _api_without_sid(monkeypatch)
+
+    async def _scenario() -> tuple[bool, WriteResult | None]:
+        caller = asyncio.ensure_future(api.set_state(device))
+        await sent.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        settled = other.state_is_settled(device)
+        result = await other.get_pending_write(device)
+
+        answered.set()
+        assert await api.get_pending_write(device) is not None
+        return settled, result
+
+    settled, result = asyncio.run(_scenario())
+
+    assert settled, "the other client has a registry of its own"
+    assert result is None
