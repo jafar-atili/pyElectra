@@ -461,7 +461,7 @@ def test_the_outcome_is_read_out_of_the_answer(response, expected) -> None:
 
 
 def _api_answering_each_call(
-    monkeypatch, responses: list[dict | None]
+    monkeypatch, responses: list[dict | None], writes: WriteRegistry | None = None
 ) -> tuple[ElectraAPI, list[dict], list[bool]]:
     """An API object answering every call with the next response.
 
@@ -469,7 +469,7 @@ def _api_answering_each_call(
     forced renewals.
     """
     api = ElectraAPI(  # type: ignore[arg-type]
-        websession=None, imei="2b95000012345678", token="a-token"
+        websession=None, imei="2b95000012345678", token="a-token", writes=writes
     )
     sent: list[dict] = []
     renewals: list[bool] = []
@@ -1286,3 +1286,69 @@ def test_a_mode_the_telemetry_reports_is_not_overridden_by_the_remembered_one(
     asyncio.run(api.get_last_telemtry(rebuilt))
 
     assert rebuilt.get_last_mode() == "COOL"
+
+
+def test_the_remembered_mode_outlives_the_client_that_wrote_it(
+    monkeypatch,
+) -> None:
+    """It is the account's, so the client a reload builds carries it too."""
+    registry = WriteRegistry()
+    first, _, _ = _api_answering_each_call(
+        monkeypatch, [{"status": 0, "data": {"res": 0}}], writes=registry
+    )
+    accepted = _device_with_state()
+    accepted.set_mode("HEAT")
+
+    assert asyncio.run(first.set_state(accepted)).outcome is WriteOutcome.ACCEPTED
+
+    second, _, _ = _api_answering_each_call(
+        monkeypatch,
+        [
+            {
+                "status": 0,
+                "data": _telemetry({"AC_MODE": "STBY"}, {"O_ODU_MODE": "IDLE"}),
+            }
+        ],
+        writes=registry,
+    )
+    rebuilt = _device()
+    asyncio.run(second.get_last_telemtry(rebuilt))
+
+    assert rebuilt.get_last_mode() == "HEAT"
+
+
+def test_an_accepted_turn_off_keeps_the_mode_the_unit_resumes_to(
+    monkeypatch,
+) -> None:
+    """Turning a unit off writes ``STBY`` over ``AC_MODE``, which is not a mode.
+
+    A unit without ``TURN_ON_OFF`` carries the power state in ``AC_MODE``, so
+    the accepted turn-off must not be remembered as the mode to resume to.
+    """
+    api, _, _ = _api_answering_each_call(
+        monkeypatch,
+        [
+            {"status": 0, "data": {"res": 0}},
+            {"status": 0, "data": {"res": 0}},
+            {
+                "status": 0,
+                "data": _telemetry({"AC_MODE": "STBY"}, {"O_ODU_MODE": "IDLE"}),
+            },
+        ],
+    )
+    unit = _device()
+    unit.update_operation_states(
+        _telemetry({"AC_MODE": "COOL", "SPT": "22"}, {"O_ODU_MODE": "COOL"})
+    )
+    unit.set_mode("HEAT")
+
+    assert asyncio.run(api.set_state(unit)).outcome is WriteOutcome.ACCEPTED
+
+    unit.turn_off()
+
+    assert asyncio.run(api.set_state(unit)).outcome is WriteOutcome.ACCEPTED
+
+    rebuilt = _device()
+    asyncio.run(api.get_last_telemtry(rebuilt))
+
+    assert rebuilt.get_last_mode() == "HEAT"
