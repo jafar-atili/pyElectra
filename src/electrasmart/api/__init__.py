@@ -66,6 +66,25 @@ class WriteRegistry:
         # clock: it is what says whether a write can still be missing from a
         # state a caller read at a moment of its own. See ``is_settled()``.
         self._sent_at: dict[Any, float] = {}
+        # The mode the unit resumes to, by device id: the mode the last write
+        # the cloud accepted left it in. It is the account's state rather than
+        # the device object's, so a device built again for the same unit - a
+        # re-fetch, or a reload that builds a new object - carries it instead of
+        # starting with no mode and resuming a stale one. See ``last_mode()``.
+        self._last_mode: dict[Any, str] = {}
+
+    def remember_mode(self, device_id: Any, mode: str) -> None:
+        """Remember the mode a write the cloud accepted left the unit in.
+
+        The mode the unit resumes to outlives the device object a caller built
+        for it: the object is re-fetched, or built anew after a reload, with no
+        mode of its own, so the account keeps the last accepted one here.
+        """
+        self._last_mode[device_id] = mode
+
+    def last_mode(self, device_id: Any) -> str | None:
+        """Return the mode the unit was last accepted to resume to, if known."""
+        return self._last_mode.get(device_id)
 
     async def write(self, device_id: Any, task: Task[WriteResult]) -> WriteResult:
         """Take a write a client just sent, and wait for what came of it.
@@ -465,6 +484,19 @@ class ElectraAPI:
             raise ElectraApiError(f"Failed to get AC operation state: {resp}")
         else:
             ac.update_operation_states(resp[Attributes.DATA])
+            self._apply_remembered_mode(ac)
+
+    def _apply_remembered_mode(self, device: ElectraAirConditioner) -> None:
+        """Give a device the mode the unit resumes to, when it reports none.
+
+        The mode the unit resumes to is the account's, kept in the registry, so
+        a device built again for the same unit - a re-fetch, or a reload that
+        builds a new object - carries it instead of starting with no mode and
+        resuming a stale one. A device whose own telemetry reports a mode keeps
+        it: that is fresher than whatever a write last left behind.
+        """
+        if device.current_mode is None:
+            device.current_mode = self._writes.last_mode(device.id)
 
     async def set_state(self, device: ElectraAirConditioner) -> WriteResult:
         """Send the operation state of a device and report what came of it.
@@ -589,6 +621,12 @@ class ElectraAPI:
             device.restore_operation_state()
         elif result.outcome is WriteOutcome.ACCEPTED:
             device.mark_operation_state_confirmed()
+            # The mode the unit resumes to is the account's, so an accepted
+            # write leaves it in the registry: the device object is replaced
+            # on a re-fetch, and the mode must not go with it.
+            mode = device.get_confirmed_mode()
+            if mode is not None:
+                self._writes.remember_mode(device.id, mode)
 
         return result
 

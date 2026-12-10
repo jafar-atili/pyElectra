@@ -1231,3 +1231,58 @@ def test_a_client_built_without_the_registry_knows_nothing_of_the_write(
 
     assert settled, "the other client has a registry of its own"
     assert result is None
+
+
+def test_a_mode_a_write_accepted_survives_a_device_being_built_again(
+    monkeypatch,
+) -> None:
+    """The mode the unit resumes to belongs to the account, not to one object.
+
+    A device built again for the same unit - a re-fetch, or a reload that builds
+    a new object - starts with no mode of its own, so a mode a write accepted
+    would be lost and the unit would resume a stale one.
+    """
+    api, _, _ = _api_answering_each_call(
+        monkeypatch,
+        [
+            {"status": 0, "data": {"res": 0}},
+            {
+                "status": 0,
+                "data": _telemetry({"AC_MODE": "STBY"}, {"O_ODU_MODE": "IDLE"}),
+            },
+        ],
+    )
+    accepted = _device_with_state()
+    accepted.set_mode("HEAT")
+
+    assert asyncio.run(api.set_state(accepted)).outcome is WriteOutcome.ACCEPTED
+
+    rebuilt = _device()
+    asyncio.run(api.get_last_telemtry(rebuilt))
+
+    assert rebuilt.get_last_mode() == "HEAT"
+
+
+def test_a_mode_the_telemetry_reports_is_not_overridden_by_the_remembered_one(
+    monkeypatch,
+) -> None:
+    """A unit that reports its own mode keeps it: that is fresher than a write."""
+    api, _, _ = _api_answering_each_call(
+        monkeypatch,
+        [
+            {"status": 0, "data": {"res": 0}},
+            {
+                "status": 0,
+                "data": _telemetry({"AC_MODE": "COOL"}, {"O_ODU_MODE": "COOL"}),
+            },
+        ],
+    )
+    accepted = _device_with_state()
+    accepted.set_mode("HEAT")
+
+    assert asyncio.run(api.set_state(accepted)).outcome is WriteOutcome.ACCEPTED
+
+    rebuilt = _device()
+    asyncio.run(api.get_last_telemtry(rebuilt))
+
+    assert rebuilt.get_last_mode() == "COOL"
