@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.3.0
+
+- New: the mode a unit resumes to is kept for the account, not on the device
+  object that happens to hold it. A device built again for the same unit - a
+  re-fetch, or a reload that builds a new object - starts with no mode of its
+  own, so a mode a command accepted was lost and the unit resumed a stale one.
+  `WriteRegistry.remember_confirmed_mode()` keeps the mode the last accepted
+  write confirmed, by device id, and `last_confirmed_mode()` answers it, so the
+  value outlives both the device object and the client that wrote it. A fetch
+  hands it to a device whose own telemetry reports no mode, which is the state
+  an off and idle unit is in; a device the telemetry does report a mode for
+  keeps it.
+
 ## 2.2.1
 
 - New: `state_is_settled()` takes an optional `since`, a moment on the clock
