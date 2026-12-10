@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.2.1
+
+- New: `state_is_settled()` takes an optional `since`, a moment on the clock
+  `time.monotonic()` reads. It asks whether the state the API served at that
+  moment already had every write of the device applied, which is what a caller
+  that read the cloud then - a setup that fetched its devices, say - has to know:
+  a write sent at or after it, or one whose lag had not passed by then, means
+  what it read can be missing that write. A caller can now ask about the moment
+  it read rather than counting the commands of its own that ran while it did.
+  Without `since` the question is about now, as before.
+
 ## 2.2.0
 
 - New: the client says when the state it serves has caught up with a write.

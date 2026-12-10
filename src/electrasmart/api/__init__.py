@@ -62,6 +62,10 @@ class WriteRegistry:
         # monotonic clock: the API serves the state from before a write for
         # SETTLE_DELAY after its answer. See ``is_settled()``.
         self._settled_at: dict[Any, float] = {}
+        # When the last write of each device was sent, by device id, on the same
+        # clock: it is what says whether a write can still be missing from a
+        # state a caller read at a moment of its own. See ``is_settled()``.
+        self._sent_at: dict[Any, float] = {}
 
     async def write(self, device_id: Any, task: Task[WriteResult]) -> WriteResult:
         """Take a write a client just sent, and wait for what came of it.
@@ -74,6 +78,7 @@ class WriteRegistry:
         the newer write would look absent while it is still awaiting its answer.
         """
         self._pending[device_id] = task
+        self._sent_at[device_id] = monotonic()
         task.add_done_callback(partial(self._finished, device_id))
 
         return await self._await(device_id, task)
@@ -142,19 +147,38 @@ class WriteRegistry:
             if task.done() and self._pending.get(device_id) is task:
                 self._pending.pop(device_id, None)
 
-    def is_settled(self, device_id: Any) -> bool:
+    def is_settled(self, device_id: Any, since: float | None = None) -> bool:
         """Return whether the state the API serves for this device is current.
 
         False while a write of it is still waiting for an answer, and while the
         API is still serving the state from before a write it has answered -
         what a fetch in either time brings back is the state that write
         replaced, not the one it left.
+
+        ``since`` asks the same of a moment of the caller's own, on this clock:
+        whether the state the API served then already had every write of the
+        device applied. A caller that read the cloud at that moment is asking
+        whether what it read can be missing a write, and a write sent at or
+        after it, or one whose lag had not passed by then, means it can. It is
+        ``None`` by default, which asks about now.
         """
         if self.has_pending(device_id):
             return False
 
         settled_at = self._settled_at.get(device_id)
-        return settled_at is None or monotonic() - settled_at >= SETTLE_DELAY
+        if settled_at is None:
+            return True
+
+        if since is None:
+            return monotonic() - settled_at >= SETTLE_DELAY
+
+        if self._sent_at.get(device_id, 0.0) > since:
+            # A write went out after that moment: whether the cloud had applied
+            # it by then is not something this can tell, and assuming it had
+            # would build a command on a state that may predate it.
+            return False
+
+        return since - settled_at >= SETTLE_DELAY
 
     async def settle(self, device_id: Any) -> WriteResult | None:
         """Wait for a device's write to be answered and for the API to catch up.
@@ -507,15 +531,24 @@ class ElectraAPI:
         """
         return await self._writes.take(device.id)
 
-    def state_is_settled(self, device: ElectraAirConditioner) -> bool:
+    def state_is_settled(
+        self, device: ElectraAirConditioner, since: float | None = None
+    ) -> bool:
         """Return whether the state the API serves for this device is current.
 
         False while a write of it is still waiting for an answer, and while the
         API is still serving the state from before a write it has answered -
         what a fetch in either time brings back is the state that write
         replaced, not the one it left.
+
+        ``since`` asks the same of a moment of the caller's own, on the clock
+        ``time.monotonic()`` reads: whether the state the API served then already
+        had every write of the device applied. A caller that read the cloud at
+        that moment - a setup that fetched its devices, say - is asking whether
+        what it read can be missing a write, and a write sent at or after it, or
+        one whose lag had not passed by then, means it can.
         """
-        return self._writes.is_settled(device.id)
+        return self._writes.is_settled(device.id, since)
 
     async def settle(self, device: ElectraAirConditioner) -> WriteResult | None:
         """Wait for a device's write to be answered and for the API to catch up.

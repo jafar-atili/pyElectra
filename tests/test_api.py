@@ -981,6 +981,31 @@ def test_the_state_is_not_settled_until_the_api_has_caught_up(monkeypatch) -> No
     assert api.state_is_settled(device)
 
 
+def test_the_state_is_settled_as_of_a_moment_the_caller_asks_about(monkeypatch) -> None:
+    """A caller can ask whether the state it read at a moment of its own is current.
+
+    A setup that fetched its devices asks about the moment it read them: a write
+    sent after it, or one whose lag had not passed by then, means what it read
+    can be missing that write - and neither is visible from the state of now.
+    """
+    api, _ = _api_returning(monkeypatch, {"status": 0, "data": {"res": 0}})
+    device = _device()
+    clock = [1000.0]
+    monkeypatch.setattr("electrasmart.api.monotonic", lambda: clock[0])
+
+    before = clock[0]
+    assert api.state_is_settled(device, since=before), "nothing was written then"
+
+    clock[0] += 10
+    assert asyncio.run(api.set_state(device)).outcome is WriteOutcome.ACCEPTED
+
+    assert not api.state_is_settled(device, since=before), "a write went out after it"
+    assert not api.state_is_settled(device, since=clock[0] + SETTLE_DELAY - 1), (
+        "the API still serves the state from before it"
+    )
+    assert api.state_is_settled(device, since=clock[0] + SETTLE_DELAY)
+
+
 def test_settle_waits_out_the_lag_and_reports_the_write(monkeypatch) -> None:
     """Settling a device waits for its write and for the API's lag behind it.
 
