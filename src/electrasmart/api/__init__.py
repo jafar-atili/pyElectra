@@ -117,6 +117,13 @@ class WriteRegistry:
         confirmed before the read is not, whatever the registry still holds - and
         a write that confirmed no mode, a fan or the value a unit reports while
         it is off, leaves this answer where it was rather than moving it.
+
+        The moment to pass for a mode a device holds is
+        ``ElectraAirConditioner.current_mode_at``, which is when the cloud
+        reported it. A caller that passes the moment of a poll of its own, or the
+        moment it built the device, is asking about a read that is not the one
+        the mode came from - telemetry can arrive after it, and the mode it
+        reports is then the newer of the two.
         """
         if since is not None and self._last_mode_at.get(device_id, 0.0) <= since:
             return None
@@ -535,6 +542,11 @@ class ElectraAPI:
         remembers. A fetch taken before that - inside ``SETTLE_DELAY`` of an
         answered write - is serving the state from before it, and a caller that
         wants the mode a write left reads it after settling.
+
+        What is put here is not an observation of the cloud, so
+        ``current_mode_at`` is left as it was: a caller that finds a moment
+        there is reading a mode the cloud reported, and one that finds none is
+        reading a mode it was told - which is what tells the two apart.
         """
         if device.current_mode is None:
             device.current_mode = self._writes.last_confirmed_mode(device.id)

@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.5.0
+
+- New: `ElectraAirConditioner.current_mode_at` is when the cloud last reported
+  `current_mode`, on the clock `time.monotonic()` reads, or `None` when no poll
+  has reported one. It is the moment to pass to `last_confirmed_mode()` for a
+  mode a device holds: a caller that passes a moment of its own - a poll, or the
+  moment it built the device - asks about a read the mode did not come from, and
+  telemetry that arrived after it is then the newer of the two without being seen
+  as it. A poll that catches the unit off and idle reports no mode, so the last
+  one seen is kept with the moment it was seen rather than looking freshly
+  observed.
+
+- New: a mode the registry lends a device, through `_apply_remembered_mode()`, is
+  not an observation of the cloud and leaves `current_mode_at` as it was. A
+  caller reading that moment therefore knows whether the mode it holds is what
+  the unit was seen in or what it was told, which is what tells an older
+  remembered mode from a newer one the cloud reported.
+
 ## 2.4.0
 
 - New: `last_confirmed_mode()` takes an optional `since`, a moment on the clock

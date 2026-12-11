@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from logging import getLogger
+from time import monotonic
 from typing import Any
 
 from .const import (
@@ -36,6 +37,12 @@ class ElectraAirConditioner:
         self.features: list[int] = []
 
         self.current_mode: str | None = None
+        # When the cloud last reported ``current_mode``, on ``monotonic()``, or
+        # ``None`` when no poll has reported one. A mode a caller put here
+        # itself, or one seeded from the registry, is not an observation of the
+        # cloud and carries no moment: ``current_mode_at`` stays ``None``, which
+        # is how a caller tells what the unit was seen in from what it was told.
+        self.current_mode_at: float | None = None
         self.collected_measure: int | None = None
         # The raw ``DIAG_L2`` telemetry block, which carries far more than the
         # three fields this library reads out of it (radio signal, coil
@@ -310,6 +317,10 @@ class ElectraAirConditioner:
         is read from ``AC_MODE`` first and ``O_ODU_MODE`` second, and
         ``current_mode`` is only ever updated with a real mode - a poll that
         catches the unit off and idle keeps the last one seen.
+
+        ``current_mode_at`` is stamped with it, so a caller holding this mode
+        can ask the registry whether a write of its own confirmed a newer one
+        without having to remember when it read this.
         """
         for candidate in (
             self._oper_data.get("AC_MODE"),
@@ -317,6 +328,7 @@ class ElectraAirConditioner:
         ):
             if candidate in MODE_VALUES:
                 self.current_mode = candidate
+                self.current_mode_at = monotonic()
                 return
 
     def get_measurement_temperature(self, field: str) -> int | None:

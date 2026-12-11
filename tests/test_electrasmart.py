@@ -242,8 +242,35 @@ def test_missing_odu_mode_does_not_break_the_update() -> None:
     ac.update_operation_states(_telemetry_for({"AC_MODE": "STBY"}, {}))
 
     assert ac.current_mode is None
+    assert ac.current_mode_at is None
     assert ac.get_last_mode() is None
     assert ac.turn_on() is False
+
+
+def test_a_poll_that_reports_no_mode_keeps_the_moment_of_the_last_one(
+    monkeypatch,
+) -> None:
+    """The moment a mode was reported moves only when the cloud reports one.
+
+    A unit that is off and idle reports no mode, and the last real one is kept
+    along with when it was seen. A poll of that kind must not make the mode look
+    more recently observed than it was: a caller asking whether a write of its
+    own confirmed a newer mode would then be told no about one that is.
+    """
+    ac = ElectraAirConditioner(_device_record())
+    clock = [1000.0]
+    monkeypatch.setattr("electrasmart.device.monotonic", lambda: clock[0])
+
+    ac.update_operation_states(_telemetry_for({"AC_MODE": "COOL"}, {}))
+
+    assert ac.current_mode == "COOL"
+    assert ac.current_mode_at == 1000.0
+
+    clock[0] += 60.0
+    ac.update_operation_states(_telemetry_for({"AC_MODE": "STBY"}, {}))
+
+    assert ac.current_mode == "COOL", "the last mode seen is kept"
+    assert ac.current_mode_at == 1000.0, "and so is when it was seen"
 
 
 def _api_returning(monkeypatch, response: dict) -> ElectraAPI:
