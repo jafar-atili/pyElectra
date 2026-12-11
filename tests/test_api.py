@@ -1006,6 +1006,59 @@ def test_the_state_is_settled_as_of_a_moment_the_caller_asks_about(monkeypatch) 
     assert api.state_is_settled(device, since=clock[0] + SETTLE_DELAY)
 
 
+def test_a_confirmed_mode_is_not_newer_than_a_state_read_after_it(monkeypatch) -> None:
+    """A mode confirmed before a caller read the state is not newer than it.
+
+    A caller that read the state of a unit at a moment of its own asks with that
+    moment, and keeps the mode it read: the account's memory is the newer answer
+    only when a write confirmed a mode after the read. A write that confirmed no
+    mode - a fan, or the value a unit reports while it is off - leaves it where
+    it was rather than moving it past what the caller read.
+    """
+    writes = WriteRegistry()
+    clock = [1000.0]
+    monkeypatch.setattr("electrasmart.api.monotonic", lambda: clock[0])
+
+    writes.remember_confirmed_mode("a-device", "HEAT")
+    read_at = clock[0]
+
+    assert writes.last_confirmed_mode("a-device", since=read_at) is None, (
+        "confirmed as the state was read, so it is not newer than it"
+    )
+    assert writes.last_confirmed_mode("a-device") == "HEAT", (
+        "without a moment to compare, it is the mode the unit resumes to"
+    )
+
+    clock[0] += 1.0
+    writes.remember_confirmed_mode("a-device", "COOL")
+
+    assert writes.last_confirmed_mode("a-device", since=read_at) == "COOL"
+    assert writes.last_confirmed_mode("another-device", since=read_at) is None
+
+
+def test_a_write_that_confirms_no_mode_leaves_the_answer_where_it_was(
+    monkeypatch,
+) -> None:
+    """A mode confirmed after a read stands, whatever a later write confirms.
+
+    The library records a mode only for a write the cloud accepted as one, so a
+    write of anything else - a fan, or a unit turned off - does not move the
+    moment the mode was confirmed, and a caller asking whether the mode is newer
+    than what it read still gets it.
+    """
+    writes = WriteRegistry()
+    clock = [1000.0]
+    monkeypatch.setattr("electrasmart.api.monotonic", lambda: clock[0])
+
+    read_at = clock[0]
+    clock[0] += 1.0
+    writes.remember_confirmed_mode("a-device", "HEAT")
+
+    clock[0] += 60.0
+
+    assert writes.last_confirmed_mode("a-device", since=read_at) == "HEAT"
+
+
 def test_settle_waits_out_the_lag_and_reports_the_write(monkeypatch) -> None:
     """Settling a device waits for its write and for the API's lag behind it.
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.4.0
+
+- New: `last_confirmed_mode()` takes an optional `since`, a moment on the clock
+  `time.monotonic()` reads, and answers the mode the unit resumes to only when a
+  write confirmed it after that moment. A caller that read the state of a unit -
+  a setup that fetched its devices - has two modes to weigh: the one the read
+  reported, and the one an accepted write of its own confirmed. It asks with the
+  moment it read, and keeps the mode it read unless the account's is newer. A
+  mode confirmed before the read is not newer than it, whatever the registry
+  still holds; a write that confirmed no mode - a fan, or the value a unit
+  reports while it is off - leaves the answer where it was rather than moving it
+  past what the caller read. Without `since` the answer is the mode itself, as
+  before.
+
 ## 2.3.0
 
 - New: the mode a unit resumes to is kept for the account, not on the device
