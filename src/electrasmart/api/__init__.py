@@ -77,6 +77,11 @@ class WriteRegistry:
         # starting with no mode and resuming a stale one. See
         # ``last_confirmed_mode()``.
         self._last_mode: dict[Any, str] = {}
+        # When that mode was confirmed, by device id, on the same clock as the
+        # two above: a caller that read the state of a unit at a moment of its
+        # own asks whether this is newer than what it read. See
+        # ``last_confirmed_mode()``.
+        self._last_mode_at: dict[Any, float] = {}
 
     def remember_confirmed_mode(self, device_id: Any, mode: str) -> None:
         """Remember the mode a write the cloud accepted left the unit in.
@@ -87,17 +92,35 @@ class WriteRegistry:
         the mode the cloud confirmed - a real mode, never the value a unit
         reports while it is off - so a write that turns a unit off leaves the
         remembered one alone.
+
+        The moment is kept with it, so a caller holding a state it read can ask
+        whether this mode is newer than what it read - see
+        ``last_confirmed_mode()``.
         """
         self._last_mode[device_id] = mode
+        self._last_mode_at[device_id] = monotonic()
 
-    def last_confirmed_mode(self, device_id: Any) -> str | None:
+    def last_confirmed_mode(
+        self, device_id: Any, *, since: float | None = None
+    ) -> str | None:
         """Return the mode the unit was last accepted to resume to, if known.
 
         Not the question ``ElectraAirConditioner.get_last_mode()`` answers: that
         is the last mode the unit was SEEN running in, on the object the caller
         holds. This is the one an accepted write confirmed, and it outlives both
         the device object and the client that sent the write.
+
+        ``since`` is a moment of the caller's own, on the same clock
+        ``is_settled()`` takes, and asks for the mode only when a write confirmed
+        it AFTER that moment. A caller that read the state of a unit asks with
+        the moment it read it, to know which of the two modes is the newer: one
+        confirmed before the read is not, whatever the registry still holds - and
+        a write that confirmed no mode, a fan or the value a unit reports while
+        it is off, leaves this answer where it was rather than moving it.
         """
+        if since is not None and self._last_mode_at.get(device_id, 0.0) <= since:
+            return None
+
         return self._last_mode.get(device_id)
 
     async def write(self, device_id: Any, task: Task[WriteResult]) -> WriteResult:
