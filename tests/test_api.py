@@ -1059,6 +1059,75 @@ def test_a_write_that_confirms_no_mode_leaves_the_answer_where_it_was(
     assert writes.last_confirmed_mode("a-device", since=read_at) == "HEAT"
 
 
+def test_a_mode_the_cloud_reported_after_a_write_is_the_newer_one(monkeypatch) -> None:
+    """A caller weighs the mode it holds by when the cloud reported it.
+
+    The moment to ask with is the one the device carries - when the cloud
+    reported the mode it holds - not the moment of a read of the caller's own: a
+    poll of its own, or the moment the device was built, is not the read the mode
+    came from, and telemetry that arrives after it is then the newer of the two
+    without being seen as it.
+    """
+    writes = WriteRegistry()
+    clock = [1000.0]
+    monkeypatch.setattr("electrasmart.device.monotonic", lambda: clock[0])
+    monkeypatch.setattr("electrasmart.api.monotonic", lambda: clock[0])
+
+    writes.remember_confirmed_mode("1234123456", "HEAT")
+    clock[0] += 60.0
+    # The cloud reports a mode of its own after that write was confirmed.
+    device = _device_with_state()
+
+    assert device.current_mode == "COOL"
+    assert device.current_mode_at == clock[0]
+    assert (
+        writes.last_confirmed_mode(device.id, since=device.current_mode_at) is None
+    ), "the mode the cloud reported after the write is the newer of the two"
+
+    clock[0] += 1.0
+    writes.remember_confirmed_mode(device.id, "HEAT")
+
+    assert (
+        writes.last_confirmed_mode(device.id, since=device.current_mode_at) == "HEAT"
+    ), "a mode confirmed after that read is the newer one"
+
+
+def test_a_mode_seeded_from_the_registry_is_not_an_observation(monkeypatch) -> None:
+    """A mode the registry lends a device is not one the cloud reported.
+
+    A device the cloud reports no mode for is given the account's, so a unit it
+    is told to resume carries it. That mode was not observed, so it carries no
+    moment - and a caller reading the moment knows whether it holds what the unit
+    was seen in or what it was told, which is what tells an older remembered mode
+    from a newer mode the cloud reported.
+    """
+    writes = WriteRegistry()
+    writes.remember_confirmed_mode("1234123456", "HEAT")
+    api = _api_without_sid(monkeypatch, writes)
+
+    async def _send_request(payload: dict) -> dict:
+        return {
+            "status": 0,
+            "data": {
+                "timeDelta": 0,
+                "commandJson": {
+                    "OPER": json.dumps(
+                        {"OPER": {"TURN_ON_OFF": "OFF", "AC_MODE": "STBY"}}
+                    ),
+                    "DIAG_L2": json.dumps({"DIAG_L2": {}}),
+                },
+            },
+        }
+
+    monkeypatch.setattr(api, "_send_request", _send_request)
+    device = _device()
+
+    asyncio.run(api.get_last_telemtry(device))
+
+    assert device.current_mode == "HEAT", "the unit resumes the account's mode"
+    assert device.current_mode_at is None, "but the cloud did not report it"
+
+
 def test_settle_waits_out_the_lag_and_reports_the_write(monkeypatch) -> None:
     """Settling a device waits for its write and for the API's lag behind it.
 
